@@ -1,0 +1,115 @@
+name: evals
+
+# Phase 3 deliverable per `context/spec.md` §7.3 and `context/progress-tracker.md`:
+#   * Every PR    -> Promptfoo 20-row smoke (≤ 90s) + DeepEval hard-rule pytest.
+#   * Push to main -> full Ragas runner on the 50-row golden set (≤ 5 min).
+#
+# Regression deltas in `context/spec.md` §7.4 (faithfulness > 5%, citation_accuracy
+# > 3%, latency_p95 > 30%) are enforced absolutely against v0.1 launch gates
+# until a baseline.json is committed in Phase 4. See `evals/thresholds.py`.
+
+on:
+  pull_request:
+    paths:
+      - "evals/**"
+      - "apps/api/src/agents/**"
+      - "apps/api/src/rag/**"
+      - "apps/api/src/prompts/**"
+      - "prompts/**"
+      - ".github/workflows/evals.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deepeval-unit:
+    name: DeepEval hard-rule assertions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - name: Install eval deps
+        run: uv pip install --system --requirement <(cd evals && uv export --no-hashes)
+        continue-on-error: true
+      - name: Fallback install (when uv export not yet wired)
+        if: ${{ failure() }}
+        run: pip install pytest deepeval
+      - name: Run DeepEval suite
+        run: python -m pytest evals/deepeval_suite.py -v --tb=short
+
+  promptfoo-smoke:
+    name: Promptfoo 20-row smoke (PR)
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Generate smoke test cases from golden set
+        run: python -m evals.build_promptfoo_tests
+      - name: Verify generated file is in sync (no drift)
+        run: |
+          if ! git diff --quiet evals/promptfoo_smoke_tests.jsonl; then
+            echo "::error::promptfoo_smoke_tests.jsonl is out of sync with golden_v1.jsonl. Run python -m evals.build_promptfoo_tests and commit."
+            git diff evals/promptfoo_smoke_tests.jsonl
+            exit 1
+          fi
+      - name: Run Promptfoo smoke
+        working-directory: evals
+        run: |
+          npx --yes promptfoo@latest eval \
+            --config promptfoo.yaml \
+            --output promptfoo_results.json \
+            --max-concurrency 4 \
+            --no-cache
+      - name: Upload promptfoo results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: promptfoo-results
+          path: evals/promptfoo_results.json
+
+  ragas-full:
+    name: Ragas full golden set (pre-merge to main)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RAGAS_JUDGE_MODEL: ${{ secrets.RAGAS_JUDGE_MODEL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install eval deps
+        run: pip install ragas datasets langchain-litellm litellm pytest
+      - name: Run Ragas (strict gates)
+        run: python -m evals.ragas_runner --strict --json | tee ragas_full.json
+      - name: Upload Ragas report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ragas-full-report
+          path: ragas_full.json

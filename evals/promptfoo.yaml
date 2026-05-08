@@ -1,0 +1,32 @@
+description: "DocuMentor PR smoke — 20 rows from golden_v1.jsonl, ≤90s budget."
+
+# The prompt template will be replaced with the Langfuse-versioned answer.vN
+# prompt once Phase 5 wires the agent. For Phase 3, the stub provider ignores
+# the prompt body and generates from the golden row directly.
+prompts:
+  - id: documentor.smoke
+    raw: |
+      You are DocuMentor, a precise assistant for Indian regulatory and legal
+      documents. Answer ONLY using the provided context. Every factual
+      statement must end with a citation in the format
+      [doc:{doc_id}, page:{page}]. If the context does not contain the
+      answer, reply EXACTLY: "I couldn't find this in the uploaded documents."
+
+      Question: {{question}}
+
+providers:
+  - id: file://promptfoo_provider.py
+    label: "stub-rag (replace with real graph in Phase 4)"
+
+defaultTest:
+  options:
+    timeoutMs: 4500     # 4.5s × 20 rows = 90s ceiling per spec §7.3
+  assert:
+    - type: latency
+      threshold: 4500
+
+# Test cases are generated from golden_v1.jsonl by build_promptfoo_tests.py
+# so the smoke set never drifts from the source of truth.
+tests: file://promptfoo_smoke_tests.jsonl
+
+outputPath: ./promptfoo_results.json
